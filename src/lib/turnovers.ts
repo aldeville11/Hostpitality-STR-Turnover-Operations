@@ -370,7 +370,7 @@ export async function syncTurnoversFromCalendars(input: {
     },
     include: {
       bookings: {
-        where: { turnover: null },
+        where: { turnover: null, status: { not: "CANCELLED" } },
         orderBy: { checkOut: "asc" },
         take: 3,
       },
@@ -379,33 +379,17 @@ export async function syncTurnoversFromCalendars(input: {
 
   const results = [];
   for (const property of properties) {
-    if (property.bookings.length === 0) {
-      // Synthesize one booking/turnover so calendar-connected properties stay ready
+    // Only real bookings become turnovers; feeds are read by the iCal integration.
+    for (const booking of property.bookings) {
       const created = await createTurnoverFromBooking({
         companyId: input.companyId,
         userId: input.userId,
         propertyId: property.id,
+        bookingId: booking.id,
         actorName: input.actorName,
-        notes: "Generated from calendar sync",
       });
-      results.push({ propertyId: property.id, ...created });
-    } else {
-      for (const booking of property.bookings) {
-        const created = await createTurnoverFromBooking({
-          companyId: input.companyId,
-          userId: input.userId,
-          propertyId: property.id,
-          bookingId: booking.id,
-          actorName: input.actorName,
-        });
-        results.push({ propertyId: property.id, bookingId: booking.id, ...created });
-      }
+      results.push({ propertyId: property.id, bookingId: booking.id, ...created });
     }
-
-    await prisma.property.update({
-      where: { id: property.id },
-      data: { calendarSyncedAt: new Date(), calendarStatus: "synced" },
-    });
   }
 
   await writeAuditLog({

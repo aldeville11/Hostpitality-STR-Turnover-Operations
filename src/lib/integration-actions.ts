@@ -8,6 +8,7 @@ import {
   runIntegrationSync,
   setIntegrationEnabled,
 } from "@/lib/integrations";
+import { fetchIcalFeed } from "@/lib/ical-fetch";
 
 function revalidateIntegrationPaths(id?: string) {
   revalidatePath("/integrations");
@@ -75,8 +76,10 @@ export async function syncIntegrationAction(formData: FormData) {
       userId: user.id,
       actorName: user.name,
       integrationId,
+      fetchFeed: fetchIcalFeed,
     });
     revalidateIntegrationPaths(integrationId);
+    if (!result.ok) return { error: result.error };
     return { ok: true as const, stats: result.stats };
   } catch (err) {
     revalidateIntegrationPaths(integrationId);

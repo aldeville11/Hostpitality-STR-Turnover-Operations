@@ -3,6 +3,7 @@ import { writeAuditLog } from "./audit";
 import { validateEntityOwnership } from "./tenant";
 import { parseJson } from "./json";
 import { enqueueJob } from "./jobs";
+import { feedHost, parseIcal } from "./ical";
 
 type CreateTurnoverInput = {
   companyId: string;
@@ -25,6 +26,7 @@ export const INTEGRATION_PROVIDERS = [
   "DIRECT",
   "GOOGLE_CALENDAR",
   "OUTLOOK",
+  "ICAL",
   "EMAIL",
   "SMS",
   "STORAGE",
@@ -74,6 +76,13 @@ export const INTEGRATION_CATALOG: Array<{
     category: "CALENDAR",
     name: "Outlook Calendar",
     description: "Import Outlook calendar events for turnover windows.",
+  },
+  {
+    provider: "ICAL",
+    category: "CALENDAR",
+    name: "Property calendar feeds (iCal)",
+    description:
+      "One-way import from each property's calendar URL (Guesty, Airbnb, Vrbo, Google and other iCal feeds).",
   },
   {
     provider: "EMAIL",
@@ -132,14 +141,6 @@ type NormalizedBooking = {
   checkOut: Date;
   status: "CONFIRMED" | "CANCELLED" | "CHANGED";
   source: string;
-};
-
-type NormalizedCalendarEvent = {
-  externalId: string;
-  title: string;
-  startsAt: Date;
-  endsAt: Date;
-  propertyUnitCode?: string;
 };
 
 function catalogEntry(provider: string) {
@@ -241,7 +242,11 @@ export async function connectIntegration(input: {
     data: {
       status: "CONNECTED",
       enabled: true,
-      externalAccount: input.externalAccount?.trim() || `${integration.provider.toLowerCase()}@hostpitality.app`,
+      externalAccount:
+        input.externalAccount?.trim() ||
+        (integration.provider === "ICAL"
+          ? "Property calendar URLs"
+          : `${integration.provider.toLowerCase()}@hostpitality.app`),
       connectedAt: new Date(),
       disabledAt: null,
       lastError: null,
@@ -318,102 +323,6 @@ export async function setIntegrationEnabled(input: {
   });
 
   return updated;
-}
-
-function mockBookingPayloads(
-  provider: IntegrationProvider,
-  properties: Array<{ id: string; unitCode: string }>
-): NormalizedBooking[] {
-  if (!properties.length) return [];
-  const primary = properties[0];
-  const secondary = properties[1] ?? properties[0];
-  const now = Date.now();
-  const day = 24 * 60 * 60 * 1000;
-
-  if (provider === "AIRBNB") {
-    return [
-      {
-        externalId: `airbnb-${primary.unitCode}-new`,
-        propertyId: primary.id,
-        guestName: "Airbnb Guest Rivera",
-        checkIn: new Date(now + 2 * day),
-        checkOut: new Date(now + 5 * day),
-        status: "CONFIRMED",
-        source: "airbnb",
-      },
-      {
-        externalId: `airbnb-${secondary.unitCode}-chg`,
-        propertyId: secondary.id,
-        guestName: "Airbnb Guest Chang",
-        checkIn: new Date(now + 6 * day),
-        checkOut: new Date(now + 9 * day + 2 * 60 * 60 * 1000),
-        status: "CHANGED",
-        source: "airbnb",
-      },
-    ];
-  }
-
-  if (provider === "VRBO") {
-    return [
-      {
-        externalId: `vrbo-${primary.unitCode}-1`,
-        propertyId: primary.id,
-        guestName: "Vrbo Guest Patel",
-        checkIn: new Date(now + 3 * day),
-        checkOut: new Date(now + 7 * day),
-        status: "CONFIRMED",
-        source: "vrbo",
-      },
-      {
-        externalId: `vrbo-${secondary.unitCode}-cancel`,
-        propertyId: secondary.id,
-        guestName: "Vrbo Guest Cancelled",
-        checkIn: new Date(now + 1 * day),
-        checkOut: new Date(now + 4 * day),
-        status: "CANCELLED",
-        source: "vrbo",
-      },
-    ];
-  }
-
-  return [
-    {
-      externalId: `direct-${primary.unitCode}-1`,
-      propertyId: primary.id,
-      guestName: "Direct Guest Chen",
-      checkIn: new Date(now + 8 * day),
-      checkOut: new Date(now + 11 * day),
-      status: "CONFIRMED",
-      source: "direct",
-    },
-  ];
-}
-
-function mockCalendarEvents(
-  provider: IntegrationProvider,
-  properties: Array<{ id: string; unitCode: string; name: string }>
-): NormalizedCalendarEvent[] {
-  if (!properties.length) return [];
-  const p = properties[0];
-  const now = Date.now();
-  const day = 24 * 60 * 60 * 1000;
-  const prefix = provider === "GOOGLE_CALENDAR" ? "gcal" : "outlook";
-  return [
-    {
-      externalId: `${prefix}-${p.unitCode}-block`,
-      title: `Owner hold · ${p.name}`,
-      startsAt: new Date(now + 14 * day),
-      endsAt: new Date(now + 16 * day),
-      propertyUnitCode: p.unitCode,
-    },
-    {
-      externalId: `${prefix}-${p.unitCode}-turnover-window`,
-      title: `Checkout window · ${p.unitCode}`,
-      startsAt: new Date(now + 5 * day + 11 * 60 * 60 * 1000),
-      endsAt: new Date(now + 5 * day + 15 * 60 * 60 * 1000),
-      propertyUnitCode: p.unitCode,
-    },
-  ];
 }
 
 async function upsertNormalizedBooking(input: {
@@ -530,7 +439,25 @@ async function upsertNormalizedBooking(input: {
       },
     });
 
-    if (changed && existing.turnover && existing.turnover.status !== "CANCELLED") {
+    if (existing.status === "CANCELLED" && existing.turnover?.status === "CANCELLED") {
+      const restored = property.defaultVendorId ? "ASSIGNED" : "SCHEDULED";
+      await prisma.turnover.update({
+        where: { id: existing.turnover.id },
+        data: { status: restored },
+      });
+      await prisma.turnoverStatusEvent.create({
+        data: {
+          turnoverId: existing.turnover.id,
+          fromStatus: "CANCELLED",
+          toStatus: restored,
+          note: "Booking restored by channel sync",
+          actorId: input.userId,
+          actorName: input.actorName ?? "integration",
+        },
+      });
+    }
+
+    if (changed && existing.turnover && existing.turnover.status !== "COMPLETED") {
       const buffer = property.turnoverBufferMins ?? 60;
       const windowStart = new Date(input.booking.checkOut.getTime() + buffer * 60 * 1000);
       const windowEnd = new Date(windowStart.getTime() + 4 * 60 * 60 * 1000);
@@ -624,181 +551,183 @@ async function upsertNormalizedBooking(input: {
   };
 }
 
-async function syncBookingProvider(input: {
+type FeedSource = { propertyId: string; propertyName: string; host: string };
+
+/** Owner blocks are not guest stays, so they never create turnovers. */
+const BLOCK_SUMMARY = /not available|^blocked\b/i;
+
+async function syncIcalFeeds(input: {
   companyId: string;
   userId: string;
   actorName?: string;
-  integration: { id: string; provider: string; name: string };
+  integration: { id: string };
+  fetchFeed: (url: string) => Promise<string>;
 }) {
+  const company = await prisma.company.findUniqueOrThrow({
+    where: { id: input.companyId },
+    select: { timezone: true },
+  });
   const properties = await prisma.property.findMany({
-    where: { companyId: input.companyId, active: true },
-    select: { id: true, unitCode: true, name: true },
+    where: { companyId: input.companyId, active: true, calendarUrl: { not: null } },
+    select: { id: true, name: true, calendarUrl: true },
     orderBy: { name: "asc" },
   });
+  if (!properties.length) throw new Error("No active property has a calendar URL");
 
-  const payloads = mockBookingPayloads(
-    input.integration.provider as IntegrationProvider,
-    properties
-  );
+  const stats = { created: 0, updated: 0, skipped: 0, fetched: 0 };
+  const feeds: FeedSource[] = [];
+  const errors: string[] = [];
 
-  let created = 0;
-  let updated = 0;
-  let skipped = 0;
+  for (const property of properties) {
+    const url = property.calendarUrl!;
+    const host = feedHost(url);
+    try {
+      const events = parseIcal(await input.fetchFeed(url), company.timezone);
+      feeds.push({ propertyId: property.id, propertyName: property.name, host });
+      stats.fetched += events.length;
 
-  for (const booking of payloads) {
-    const result = await upsertNormalizedBooking({
-      companyId: input.companyId,
-      userId: input.userId,
-      actorName: input.actorName,
-      booking,
-      integrationId: input.integration.id,
-    });
-    if ("created" in result && result.created) created += 1;
-    else if ("updated" in result && result.updated) updated += 1;
-    else skipped += 1;
-  }
+      const now = Date.now();
+      const seen = new Set<string>();
 
-  // Mark property booking sources when connected
-  if (properties[0]) {
-    await prisma.property.update({
-      where: { id: properties[0].id },
-      data: {
-        bookingSource: input.integration.provider.toLowerCase(),
-        calendarStatus: "synced",
-        calendarSyncedAt: new Date(),
-      },
-    });
-  }
+      for (const event of events) {
+        const externalId = `ical:${event.uid}`;
+        seen.add(externalId);
 
-  return { created, updated, skipped, fetched: payloads.length };
-}
+        const stale = event.end.getTime() < now - 24 * 60 * 60 * 1000;
+        if (stale || event.recurring || BLOCK_SUMMARY.test(event.summary)) {
+          stats.skipped += 1;
+          continue;
+        }
 
-async function syncCalendarProvider(input: {
-  companyId: string;
-  userId: string;
-  actorName?: string;
-  integration: { id: string; provider: string; name: string };
-}) {
-  const properties = await prisma.property.findMany({
-    where: { companyId: input.companyId, active: true },
-    select: { id: true, unitCode: true, name: true, turnoverBufferMins: true },
-    orderBy: { name: "asc" },
-  });
-
-  const events = mockCalendarEvents(
-    input.integration.provider as IntegrationProvider,
-    properties
-  );
-
-  let created = 0;
-  let updated = 0;
-  let skipped = 0;
-
-  for (const event of events) {
-    const property = event.propertyUnitCode
-      ? properties.find((p) => p.unitCode === event.propertyUnitCode)
-      : properties[0];
-
-    const existing = await prisma.calendarEvent.findUnique({
-      where: {
-        integrationId_externalId: {
-          integrationId: input.integration.id,
-          externalId: event.externalId,
-        },
-      },
-    });
-
-    if (existing) {
-      await prisma.calendarEvent.update({
-        where: { id: existing.id },
-        data: {
-          title: event.title,
-          startsAt: event.startsAt,
-          endsAt: event.endsAt,
-          propertyId: property?.id ?? null,
-          rawJson: JSON.stringify(event),
-        },
-      });
-      updated += 1;
-      continue;
-    }
-
-    // Prevent duplicate turnover creation for checkout-window style events
-    // by only creating a booking/turnover when no overlapping booking exists.
-    let linkedTurnoverId: string | null = null;
-    if (property && /checkout|turnover/i.test(event.title)) {
-      const overlapping = await prisma.booking.findFirst({
-        where: {
-          propertyId: property.id,
-          status: { not: "CANCELLED" },
-          checkOut: {
-            gte: new Date(event.startsAt.getTime() - 12 * 60 * 60 * 1000),
-            lte: new Date(event.endsAt.getTime() + 12 * 60 * 60 * 1000),
-          },
-        },
-        include: { turnover: true },
-      });
-
-      if (overlapping?.turnover) {
-        linkedTurnoverId = overlapping.turnover.id;
-        skipped += 1;
-      } else if (!overlapping) {
-        const booking = await prisma.booking.create({
-          data: {
-            propertyId: property.id,
-            externalId: `cal-${event.externalId}`,
-            guestName: "Calendar import",
-            checkIn: new Date(event.startsAt.getTime() - 3 * 24 * 60 * 60 * 1000),
-            checkOut: event.startsAt,
-            source: input.integration.provider.toLowerCase(),
-            status: "CONFIRMED",
-            lastSyncedAt: new Date(),
-          },
+        const existing = await prisma.booking.findFirst({
+          where: { propertyId: property.id, externalId },
+          select: { status: true },
         });
-        const createdTurnover = await createTurnoverFromBookingSafe({
+        if (event.cancelled && (!existing || existing.status === "CANCELLED")) {
+          stats.skipped += 1;
+          continue;
+        }
+
+        const result = await upsertNormalizedBooking({
           companyId: input.companyId,
           userId: input.userId,
-          propertyId: property.id,
-          bookingId: booking.id,
           actorName: input.actorName,
-          notes: `Created from ${input.integration.name} event (deduped by external calendar id)`,
+          integrationId: input.integration.id,
+          booking: {
+            externalId,
+            propertyId: property.id,
+            guestName: event.summary || "Guest",
+            checkIn: event.start,
+            checkOut: event.end,
+            status: event.cancelled ? "CANCELLED" : "CONFIRMED",
+            source: "ical",
+          },
         });
-        linkedTurnoverId = createdTurnover.turnoverId;
+        if ("created" in result) stats.created += 1;
+        else if ("updated" in result && !("changed" in result && !result.changed)) {
+          stats.updated += 1;
+        } else stats.skipped += 1;
+
+        await recordCalendarEvent({
+          companyId: input.companyId,
+          integrationId: input.integration.id,
+          propertyId: property.id,
+          externalId,
+          host,
+          event,
+          turnoverId: "turnoverId" in result ? result.turnoverId : undefined,
+        });
       }
+
+      // Booking feeds cancel by dropping the event. Only future stays are cancelled.
+      const removed = await prisma.booking.findMany({
+        where: {
+          propertyId: property.id,
+          property: { companyId: input.companyId },
+          externalId: { startsWith: "ical:", notIn: [...seen] },
+          status: { not: "CANCELLED" },
+          checkIn: { gt: new Date(now) },
+        },
+      });
+      for (const booking of removed) {
+        await upsertNormalizedBooking({
+          companyId: input.companyId,
+          userId: input.userId,
+          actorName: input.actorName,
+          integrationId: input.integration.id,
+          booking: {
+            externalId: booking.externalId!,
+            propertyId: property.id,
+            guestName: booking.guestName ?? "Guest",
+            checkIn: booking.checkIn,
+            checkOut: booking.checkOut,
+            status: "CANCELLED",
+            source: "ical",
+          },
+        });
+        await prisma.calendarEvent.deleteMany({
+          where: {
+            companyId: input.companyId,
+            integrationId: input.integration.id,
+            externalId: `${property.id}:${booking.externalId}`,
+          },
+        });
+        stats.updated += 1;
+      }
+
+      await prisma.property.update({
+        where: { id: property.id },
+        data: { calendarStatus: "synced", calendarSyncedAt: new Date() },
+      });
+    } catch (err) {
+      const message = `${property.name} (${host}): ${err instanceof Error ? err.message : "failed"}`;
+      errors.push(message);
+      await prisma.integrationWebhookLog.create({
+        data: {
+          companyId: input.companyId,
+          integrationId: input.integration.id,
+          eventType: "ical.feed_failed",
+          payloadJson: JSON.stringify({ propertyId: property.id, host }),
+          status: "FAILED",
+          error: message,
+          processedAt: new Date(),
+        },
+      });
     }
-
-    await prisma.calendarEvent.create({
-      data: {
-        companyId: input.companyId,
-        integrationId: input.integration.id,
-        propertyId: property?.id ?? null,
-        externalId: event.externalId,
-        title: event.title,
-        startsAt: event.startsAt,
-        endsAt: event.endsAt,
-        source: input.integration.provider,
-        linkedTurnoverId,
-        rawJson: JSON.stringify(event),
-      },
-    });
-    created += 1;
   }
 
-  if (properties[0]) {
-    await prisma.property.update({
-      where: { id: properties[0].id },
-      data: {
-        calendarStatus: "synced",
-        calendarSyncedAt: new Date(),
-        calendarUrl:
-          input.integration.provider === "GOOGLE_CALENDAR"
-            ? "https://calendar.google.com/calendar/ical/demo/public/basic.ics"
-            : "https://outlook.office365.com/owa/calendar/demo/calendar.ics",
-      },
-    });
-  }
+  return { stats, feeds, errors };
+}
 
-  return { created, updated, skipped, fetched: events.length };
+async function recordCalendarEvent(input: {
+  companyId: string;
+  integrationId: string;
+  propertyId: string;
+  externalId: string;
+  host: string;
+  event: { summary: string; start: Date; end: Date };
+  turnoverId?: string;
+}) {
+  const externalId = `${input.propertyId}:${input.externalId}`;
+  const data = {
+    title: input.event.summary || "Guest",
+    startsAt: input.event.start,
+    endsAt: input.event.end,
+    rawJson: JSON.stringify({ feedHost: input.host }),
+    ...(input.turnoverId ? { linkedTurnoverId: input.turnoverId } : {}),
+  };
+  await prisma.calendarEvent.upsert({
+    where: { integrationId_externalId: { integrationId: input.integrationId, externalId } },
+    create: {
+      ...data,
+      companyId: input.companyId,
+      integrationId: input.integrationId,
+      propertyId: input.propertyId,
+      externalId,
+      source: "ICAL",
+    },
+    update: data,
+  });
 }
 
 async function syncMessagingProvider(input: {
@@ -923,11 +852,21 @@ export async function runIntegrationSync(input: {
   userId: string;
   actorName?: string;
   integrationId: string;
+  /** Pass fetchIcalFeed; kept out of this module because client code imports it. */
+  fetchFeed: (url: string) => Promise<string>;
 }) {
   const integration = await prisma.integration.findFirst({
     where: { id: input.integrationId, companyId: input.companyId },
   });
   if (!integration) throw new Error("Integration not found");
+  if (
+    (integration.category === "BOOKING" || integration.category === "CALENDAR") &&
+    integration.provider !== "ICAL"
+  ) {
+    throw new Error(
+      `${integration.name} has no live sync. Use Property calendar feeds (iCal) instead.`
+    );
+  }
   if (!integration.enabled && integration.status !== "CONNECTED") {
     throw new Error("Connect and enable this integration before syncing");
   }
@@ -943,20 +882,16 @@ export async function runIntegrationSync(input: {
   const startedAt = new Date();
   try {
     let stats = { created: 0, updated: 0, skipped: 0, fetched: 0 };
-    if (integration.category === "BOOKING") {
-      stats = await syncBookingProvider({
+    let feeds: FeedSource[] = [];
+    let feedErrors: string[] = [];
+    if (integration.provider === "ICAL") {
+      ({ stats, feeds, errors: feedErrors } = await syncIcalFeeds({
         companyId: input.companyId,
         userId: input.userId,
         actorName: input.actorName,
         integration,
-      });
-    } else if (integration.category === "CALENDAR") {
-      stats = await syncCalendarProvider({
-        companyId: input.companyId,
-        userId: input.userId,
-        actorName: input.actorName,
-        integration,
-      });
+        fetchFeed: input.fetchFeed,
+      }));
     } else if (integration.category === "MESSAGING") {
       stats = await syncMessagingProvider({
         companyId: input.companyId,
@@ -973,9 +908,14 @@ export async function runIntegrationSync(input: {
       data: {
         integrationId: integration.id,
         type: "SYNC",
-        status: "SUCCESS",
-        summary: `Synced ${integration.name}: ${stats.created} created, ${stats.updated} updated, ${stats.skipped} skipped`,
-        detailJson: JSON.stringify(stats),
+        status: feedErrors.length ? "FAILED" : "SUCCESS",
+        summary: `Synced ${integration.name}${
+          feeds.length
+            ? ` from ${feeds.map((f) => `${f.host} (${f.propertyName})`).join(", ")}`
+            : ""
+        }: ${stats.created} created, ${stats.updated} updated, ${stats.skipped} skipped`,
+        detailJson: JSON.stringify(feeds.length ? { ...stats, feeds } : stats),
+        error: feedErrors.join("; ") || null,
         recordsCreated: stats.created,
         recordsUpdated: stats.updated,
         recordsSkipped: stats.skipped,
@@ -987,11 +927,11 @@ export async function runIntegrationSync(input: {
     await prisma.integration.update({
       where: { id: integration.id },
       data: {
-        status: "CONNECTED",
+        status: feedErrors.length ? "ERROR" : "CONNECTED",
         enabled: true,
         lastSyncAt: new Date(),
-        lastSuccessAt: new Date(),
-        lastError: null,
+        ...(feedErrors.length ? {} : { lastSuccessAt: new Date() }),
+        lastError: feedErrors.join("; ") || null,
         syncCursor: event.id,
       },
     });
@@ -1005,6 +945,9 @@ export async function runIntegrationSync(input: {
       metadata: stats,
     });
 
+    if (feedErrors.length) {
+      return { ok: false as const, stats, eventId: event.id, error: feedErrors.join("; ") };
+    }
     return { ok: true as const, stats, eventId: event.id };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Sync failed";
